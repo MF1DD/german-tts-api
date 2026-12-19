@@ -1,0 +1,64 @@
+{
+  "host": "0.0.0.0",
+  "port": 8080,
+  "backend": "vulkan",
+  "device": 0,
+  "threads": 8,
+  "lazy_load": true,
+  "max_loaded_models": 1,
+  "voice_dir": "/voices",
+  "models": [
+    {
+      "id": "higgs3",
+      "family": "higgs_audio_tts",
+      "task": "clon",
+      "mode": "offline",
+      "path": "/models/lab/Higgs-Audio-v3-TTS-4B-GGUF/higgs-audio-v3-tts-4b-q8_0.gguf"
+    },
+    {
+      "id": "voxtral",
+      "family": "voxtral_tts",
+      "task": "tts",
+      "mode": "offline",
+      "path": "/models/lab/Voxtral-4B-TTS-2603-GGUF/voxtral-4b-tts-2603-q8_0.gguf",
+      "session_options": {
+        "language": "de"
+      }
+    },
+    {
+      "id": "omnivoice",
+      "family": "omnivoice",
+      "task": "tts",
+      "mode": "offline",
+      "path": "/models/lab/OmniVoice-GGUF/omnivoice-q8_0.gguf"
+    },
+    {
+      "id": "qwen3-base",
+      "family": "qwen3_tts",
+      "task": "clon",
+      "mode": "offline",
+      "path": "/models/lab/Qwen3-TTS-12Hz-1.7B-Base-GGUF/qwen3-tts-12hz-1.7b-base-q8_0_v2.gguf",
+      "session_options": {
+        "language": "de"
+      }
+    },
+    {
+      "id": "qwen3-customvoice",
+      "family": "qwen3_tts",
+      "task": "tts",
+      "mode": "offline",
+      "path": "/models/lab/Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF/qwen3-tts-12hz-1.7b-customvoice-q8_0.gguf",
+      "session_options": {
+        "language": "de"
+      }
+    },
+    {
+      "id": "fish-s2",
+      "family": "fish_audio",
+      "task": "clon",
+      "mode": "offline",
+      "path": "/models/lab/Fish-Audio-S2-Pro-GGUF/fish-audio-s2-pro-q8_0.gguf"
+    }
+  ],
+  "idle_unload_ms": 60000
+}

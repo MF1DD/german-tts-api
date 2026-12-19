@@ -1,0 +1,1 @@
+Guten Tag. Dies ist die Standardstimme dieses Projekts. Sie wurde künstlich erzeugt und darf frei verwendet werden. Eigene Stimmen lassen sich leicht ergänzen, indem man eine Aufnahme und ihren genauen Wortlaut hinterlegt.

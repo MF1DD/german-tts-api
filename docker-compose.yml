@@ -1,0 +1,75 @@
+# TTS-API: Orchestrator + audio.cpp (Vulkan).
+#
+# Start:  docker compose up -d --build
+# Logs:   docker compose logs -f api
+# Stop:   docker compose down
+#
+# Die Modellgewichte werden read-only aus ${MODELS_ROOT} gemountet
+# (Standard: ./models, siehe docs/models.md).
+
+name: tts-api
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  audiocpp:
+    image: ghcr.io/0xshug0/audio.cpp:full-vulkan
+    container_name: tts-audiocpp
+    user: "1000:1000"
+    command: ["server", "--config", "/config/server.json", "--log"]
+    devices: ["/dev/dri"]
+    group_add: ["${GID_RENDER:-983}", "${GID_VIDEO:-987}"]
+    volumes:
+      - "${MODELS_ROOT:-./models}:/models:ro"
+      - "./voices:/voices:ro"
+      - "./voice-cache:/voice-cache:ro"
+      - "./config/server.json:/config/server.json:ro"
+      - "./output/audiocpp:/output"
+    shm_size: "8gb"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    logging: *default-logging
+
+  api:
+    build: ./api
+    image: tts-api:latest
+    container_name: tts-api
+    user: "1000:1000"
+    ports:
+      - "${API_PORT:-8300}:8000"
+    env_file: .env
+    environment:
+      - OUTPUT_DIR=/output
+      - BACKEND_AUDIOCPP_URL=http://audiocpp:8080
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - "./output:/output"
+      - "./voices:/voices:ro"
+      - "./voice-cache:/voice-cache"
+    depends_on:
+      audiocpp:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    logging: *default-logging

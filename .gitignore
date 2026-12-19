@@ -1,0 +1,19 @@
+# Secrets und Laufzeitdaten
+.env
+output/
+voice-cache/
+__pycache__/
+*.pyc
+.venv/
+
+# Test- und Hilfsartefakte
+tests/
+smoke-*.wav
+*.bak
+*.bak-*
+
+# Stimmen: nur die mitgelieferte Default-Stimme wird geteilt.
+# Eigene Stimmen bleiben lokal (siehe docs/voices.md).
+voices/*
+!voices/default.wav
+!voices/default.txt
