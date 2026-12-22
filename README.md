@@ -91,9 +91,20 @@ make health                   # API + Backends prüfen
 make smoke                    # kurzer End-to-End-Test (higgs)
 ```
 
-CPU statt GPU: `docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d --build`.
+CPU statt GPU: `make up-cpu` bzw.
+`docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d --build`.
 
 Logs: `make logs` · Status: `make ps` · Stoppen: `make down`
+
+Sofort ohne eigene Stimme loslegen: `qwen3-customvoice` nutzt neun eingebaute
+Sprecher und braucht keine Datei in `voices/`.
+
+```bash
+curl -s -X POST http://localhost:8300/v1/tts \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3-customvoice","voice":"vivian","text":"Hallo Welt."}' \
+  -o hallo.wav
+```
 
 ## OpenAI-Kompatibilität
 
@@ -287,7 +298,7 @@ mitschicken – als Header `X-API-Key: <key>` oder `Authorization: Bearer <key>`
 |---|---|---|
 | `POST` | `/v1/jobs` | Job anlegen, `202` + Job-ID |
 | `GET` | `/v1/jobs/{id}` | Status, Phase, Fortschritt, Ergebnis |
-| `GET` | `/v1/jobs/{id}/audio` | Fertige Datei (WAV/MP3/FLAC/OGG/ZIP) |
+| `GET` | `/v1/jobs/{id}/audio` | Fertige Datei (WAV/MP3/FLAC/OGG/Opus/AAC/PCM/ZIP) |
 | `GET` | `/v1/jobs/{id}/chunks/{n}` | Einzelnen Chunk laden (1-basiert) |
 | `GET` | `/v1/jobs` | Jobs auflisten (`?status=`, `?limit=`) |
 | `POST` | `/v1/jobs/{id}/cancel` | Job abbrechen |
@@ -383,7 +394,7 @@ Antwort `202 Accepted`:
 | `retries` | int | Wiederholungen pro Chunk bei ASR-Prüfung (0–10) |
 | `max_tokens` | int | Maximale Audio-Tokens pro Chunk |
 | `normalize` | bool | Loudness-Normalisierung auf −14 LUFS |
-| `format` | string | `wav`, `mp3`, `flac`, `ogg` |
+| `format` | string | `wav`, `mp3`, `flac`, `ogg`, `opus`, `aac`, `pcm` |
 | `language` | string | Sprache für die ASR-Prüfung (Standard `de`) |
 | `extra` | object | Backend-spezifische Felder (z. B. `seed`, `cfg_value`) |
 
@@ -549,20 +560,29 @@ Alle Einstellungen liegen in `.env`. Nach Änderungen: `make restart`.
 | `API_KEY` | leer | Optionaler API-Key (`X-API-Key`/Bearer) |
 | `CORS_ORIGINS` | `*` | Erlaubte Browser-Origins (Komma-Liste) |
 | `OUTPUT_DIR` | `/output` | Job-Verzeichnis im Container |
+| `TTS_UID` / `TTS_GID` | `1000` / `1000` | Host-UID/GID für die Container-Prozesse und Bind-Mounts |
 | `VOICES_DIR` | `/voices` | Zentraler Voice-Ordner (`<name>.<audio>` + `<name>.txt`) |
 | `VOICE_TEXT_REQUIRED` | `true` | Transkript aus `<name>.txt` ist Pflicht für Cloning |
 | `VOICE_CACHE_DIR` | `/voice-cache` | Cache für WAV-Konvertierungen (MP3/FLAC/…) |
 | `WORKERS` | `1` | Parallele Jobs (1 empfohlen, audio.cpp lädt nur ein Modell) |
 | `MAX_TEXT_CHARS` | `200000` | Maximale Textlänge |
+| `MAX_AUDIO_UPLOAD_MB` | `25` | Maximale Uploadgröße für Transkription/Übersetzung |
 | `SYNC_TIMEOUT_S` | `1800` | Wartezeit für `POST /v1/tts` |
 | `JOB_RETENTION_DAYS` | `0` | Automatische Löschung fertiger Jobs (0 = nie) |
 | `DEFAULT_FORMAT` | `wav` | Fallback-Format |
+| `DEFAULT_MODEL` | erstes aktives Modell | Standardmodell für OpenAI-Requests ohne `model` |
+| `MODEL_ALIASES` | `tts-1`, `tts-1-hd`, `gpt-4o-mini-tts` → `DEFAULT_MODEL` | OpenAI-Modellnamen → interner Slug |
+| `OPENAI_VOICE_MAP` | leer | OpenAI-Stimmen → eigene Stimme (`alloy=Debi_Derryberry,…`) |
 | `LOG_LEVEL` | `INFO` | Log-Level |
+| `AUDIOCPP_IMAGE` | `ghcr.io/0xshug0/audio.cpp:full-vulkan` | Engine-Image |
+| `AUDIOCPP_BACKEND` | `vulkan` | Engine-Backend (`vulkan` oder `cpu`) |
+| `AUDIOCPP_DEVICE_PATH` | `/dev/dri` | Host-Gerät für den GPU-Betrieb |
+| `AUDIOCPP_DEVICE_ID` | `0` | audio.cpp-Geräte-ID |
 | `GID_RENDER` | `983` | Render-Gruppen-ID des Hosts für `/dev/dri` |
 | `GID_VIDEO` | `987` | Video-Gruppen-ID des Hosts für `/dev/dri` |
 | `BACKEND_AUDIOCPP_URL` | `http://audiocpp:8080` | audio.cpp-Adresse |
 | `MODELS_ROOT` | `./models` | Host-Pfad der Modellgewichte (read-only nach `/models`) |
-| `ASR_URL` | `http://host.docker.internal:9000/asr` | Whisper-ASR für `VERIFY` |
+| `ASR_URL` | `http://host.docker.internal:9000/asr` | Whisper-ASR für `VERIFY` sowie `/v1/audio/transcriptions` und `/v1/audio/translations` |
 | `ASR_TIMEOUT_S` | `1800` | ASR-Timeout |
 | `NORMALIZE_LUFS` | `-14` | Ziel-Lautheit |
 | `NORMALIZE_TP` | `-1.5` | True Peak |
@@ -634,6 +654,7 @@ tts-api/
 ├── scripts/longform_test.py Langformtest gegen alle Modelle
 ├── output/              Jobs, Chunks, fertige Dateien
 ├── docker-compose.yml
+├── docker-compose.cpu.yml CPU-Override ohne GPU
 ├── .env / .env.example
 ├── LICENSE              MIT (nur der Code, nicht die Modellgewichte)
 └── Makefile
@@ -716,8 +737,10 @@ Optionen: `--voices name1,name2`, `--no-chunk`, `--chunk-chars N`,
 - **GPU-Gruppen:** Die Compose-Datei nutzt `GID_RENDER`/`GID_VIDEO` aus der
   `.env` (Standard `983`/`987`). Die IDs des Hosts mit
   `docker compose exec audiocpp id` prüfen und in der `.env` anpassen.
-- **Kein Vulkan-Gerät:** Der Stack braucht `/dev/dri` (AMD/Intel). NVIDIA wird
-  vom mitgelieferten Vulkan-Image nicht unterstützt.
+- **Kein Vulkan-Gerät:** Der GPU-Stack braucht `/dev/dri` (AMD/Intel); NVIDIA
+  wird vom mitgelieferten Vulkan-Image nicht unterstützt. Ohne GPU den
+  CPU-Override nutzen: `make up-cpu` bzw.
+  `docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d --build`.
 - **Voice fehlt / `422`:** `curl -s http://localhost:8300/v1/voices | jq`
   prüfen. Jede Stimme braucht `<name>.<audio>` und `<name>.txt` in `voices/`
   (bzw. unter `VOICES_DIR`). Neue Paare werden ohne Neustart erkannt.
@@ -742,9 +765,16 @@ Optionen: `--voices name1,name2`, `--no-chunk`, `--chunk-chars N`,
 - **Keine Stimmen im Repo.** `voices/` ist von `.gitignore` ausgenommen (außer
   der mitgelieferten `default.*`). Lade keine fremden Stimmaufnahmen hoch.
 
-## Rechtliches
+## Lizenz
 
-Der **Code** dieses Projekts steht unter der **MIT-Lizenz** (siehe `LICENSE`).
+Der **Quellcode** dieses Projekts steht unter der **MIT-Lizenz** (siehe
+[`LICENSE`](LICENSE)).
+
+**Weiterverwendung ist ausdrücklich erlaubt** – Nutzung, Veränderung und
+Weitergabe sind frei, solange der Copyright-Hinweis und der Lizenztext
+mitgeführt werden. Bitte nennt das Projekt in abgeleiteten Werken zusätzlich
+mit Link auf dieses Repository (Namensnennung:
+**MF1DD / german-tts-api**, https://github.com/MF1DD/german-tts-api).
 
 Die **Modellgewichte** werden nicht mitgeliefert und behalten ihre jeweiligen
 Lizenzen – die Engine audio.cpp ist Apache-2.0, die Modelle nicht:
