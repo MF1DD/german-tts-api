@@ -80,8 +80,12 @@ def _global_rows(settings: Settings) -> str:
         ("SYNC_TIMEOUT_S", f"`{settings.sync_timeout_s}`", "Wartezeit fuer `POST /v1/tts`, danach `202`."),
         ("JOB_RETENTION_DAYS", f"`{settings.job_retention_days}`", "Automatische Loeschung fertiger Jobs (0 = nie)."),
         ("DEFAULT_FORMAT", f"`{settings.default_format}`", "Fallback-Format, wenn ein Modell nichts anderes vorgibt."),
+        ("DEFAULT_MODEL", f"`{settings.default_model}`", "Standardmodell, wenn im Request kein `model` angegeben ist."),
+        ("MODEL_ALIASES", f"`{', '.join(f'{k}={v}' for k, v in settings.model_aliases.items()) or '(leer)'}`", "OpenAI-Modellnamen -> interner Slug."),
+        ("OPENAI_VOICE_MAP", f"`{', '.join(f'{k}={v}' for k, v in settings.openai_voice_map.items()) or '(leer)'}`", "OpenAI-Stimmen -> eigene Stimme."),
+        ("MAX_AUDIO_UPLOAD_MB", f"`{settings.max_audio_upload_mb}`", "Maximale Uploadgroesse fuer `/v1/audio/transcriptions` und `/v1/audio/translations`."),
         ("MODELS", f"`{','.join(settings.models)}`", "Aktive Modell-Eintraege (Komma-Liste)."),
-        ("ASR_URL", f"`{settings.asr_url or '(leer)'}`", "Whisper-ASR-Webservice fuer `verify=true`."),
+        ("ASR_URL", f"`{settings.asr_url or '(leer)'}`", "Whisper-ASR-Webservice fuer `verify=true` und die OpenAI-Transkriptionsendpunkte."),
         ("ASR_TIMEOUT_S", f"`{settings.asr_timeout_s}`", "Timeout pro ASR-Anfrage."),
         ("NORMALIZE_LUFS", f"`{settings.normalize_lufs}`", "Ziel-Lautheit der Loudness-Normalisierung."),
         ("NORMALIZE_TP", f"`{settings.normalize_tp}`", "True Peak (dBTP)."),
@@ -258,12 +262,15 @@ dann auf das lokale Netz beschränkt bleiben.
 | `POST` | `/v1/jobs/{id}/cancel` | ja | Job abbrechen |
 | `DELETE` | `/v1/jobs/{id}` | ja | Fertigen Job inkl. Dateien löschen |
 | `POST` | `/v1/tts` | ja | Synchron: Text rein, Audio raus |
-| `POST` | `/v1/audio/speech` | ja | OpenAI-kompatibel (Music Assistant) |
-| `GET` | `/v1/models` | ja | Alle Modelle + aktuelle Defaults |
-| `GET` | `/v1/models/{name}` | ja | Ein Modell im Detail |
-| `GET` | `/v1/models/{name}/voices` | ja | Verfügbare Stimmen |
-| `GET` | `/v1/voices` | ja | Alle Stimmen der zentralen Bibliothek |
-| `GET` | `/v1/voices/{name}` | ja | Eine Stimme inkl. Transkript |
+| `POST` | `/v1/audio/speech` | ja | OpenAI-kompatibel: TTS |
+| `POST` | `/v1/audio/transcriptions` | ja | OpenAI-kompatibel: Audio zu Text (ASR) |
+| `POST` | `/v1/audio/translations` | ja | OpenAI-kompatibel: Audio zu englischem Text |
+| `GET` | `/v1/audio/voices` | ja | Erweiterung: Stimmenliste (Music Assistant) |
+| `GET` | `/v1/models` | ja | OpenAI-Modellliste + Legacy-Metadaten |
+| `GET` | `/v1/models/{name}` | ja | Ein Modell im Detail (inkl. Aliasse) |
+| `GET` | `/v1/models/{name}/voices` | ja | Erweiterung: verfuegbare Stimmen |
+| `GET` | `/v1/voices` | ja | Erweiterung: alle Stimmen der Bibliothek |
+| `GET` | `/v1/voices/{name}` | ja | Erweiterung: eine Stimme inkl. Transkript |
 
 ### 4.1 `GET /health`
 
@@ -297,9 +304,13 @@ Beispiel:
 
 ### 4.2 `GET /v1/models` und `GET /v1/models/{name}`
 
-`/v1/models` liefert `{"count": N, "models": [ ... ]}`; mit Namen kommt ein
-einzelnes Objekt. Die Werte sind die **wirksamen Defaults** aus der `.env`
-(nicht die Request-Überschreibungen).
+`/v1/models` liefert die OpenAI-Standardfelder (`object: "list"`,
+`data: [{id, object, created, owned_by}]`) sowie rückwärtskompatibel `count`
+und `models` mit den vollständigen Metadaten. Mit Namen kommt ein einzelnes
+Objekt (Standardfelder + Detailfelder). Die Werte sind die **wirksamen
+Defaults** aus der `.env` (nicht die Request-Überschreibungen). Modell-Aliase
+aus `MODEL_ALIASES` (Standard: `tts-1`, `tts-1-hd`, `gpt-4o-mini-tts` →
+`DEFAULT_MODEL`) werden aufgelöst.
 
 | Feld | Bedeutung |
 |---|---|

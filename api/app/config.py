@@ -31,8 +31,25 @@ DEFAULT_MODEL_IDS = [
     "fish-s2",
 ]
 
-VALID_FORMATS = ("wav", "mp3", "flac", "ogg")
+VALID_FORMATS = ("wav", "mp3", "flac", "ogg", "opus", "aac", "pcm")
 VALID_BACKENDS = ("audiocpp",)
+
+OPENAI_STANDARD_MODELS = ("tts-1", "tts-1-hd", "gpt-4o-mini-tts")
+OPENAI_STANDARD_VOICES = (
+    "alloy",
+    "ash",
+    "ballad",
+    "coral",
+    "echo",
+    "fable",
+    "onyx",
+    "nova",
+    "sage",
+    "shimmer",
+    "verse",
+)
+OPENAI_SPEECH_FORMATS = ("mp3", "opus", "aac", "flac", "wav", "pcm")
+OPENAI_ASR_FORMATS = ("json", "text", "srt", "verbose_json", "vtt")
 
 
 def _raw(name: str) -> str | None:
@@ -86,6 +103,25 @@ def _json_object(name: str, default: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError(f"{name} muss ein JSON-Objekt sein, ist aber {type(parsed).__name__}")
     return parsed
+
+
+def _pairs(name: str, default: dict[str, str] | None = None) -> dict[str, str]:
+    """Parst ``a=b,c=d`` aus einer Env-Variable."""
+    value = _raw(name)
+    if value is None:
+        return dict(default or {})
+    result: dict[str, str] = {}
+    for item in value.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"{name} muss Paare in der Form a=b enthalten (ist {item!r})")
+        key, target = (part.strip() for part in item.split("=", 1))
+        if not key or not target:
+            raise ValueError(f"{name} enthaelt ein leeres Paar: {item!r}")
+        result[key] = target
+    return result
 
 
 def slug_prefix(slug: str) -> str:
@@ -162,6 +198,10 @@ class Settings:
     voice_text_required: bool
     voice_cache_dir: Path
     log_level: str
+    default_model: str
+    model_aliases: dict[str, str]
+    openai_voice_map: dict[str, str]
+    max_audio_upload_mb: int
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -233,6 +273,29 @@ class Settings:
             if cfg.enabled and cfg.backend not in backend_urls:
                 raise ValueError(f"Backend {cfg.backend!r} hat keine URL")
 
+        enabled = [slug for slug, cfg in models.items() if cfg.enabled]
+        default_model = _get("DEFAULT_MODEL", "").strip()
+        if not default_model:
+            default_model = enabled[0] if enabled else next(iter(models), "")
+        if default_model and (
+            default_model not in models or not models[default_model].enabled
+        ):
+            raise ValueError(
+                f"DEFAULT_MODEL {default_model!r} ist kein aktives Modell "
+                f"(verfuegbar: {', '.join(enabled) or '-'})"
+            )
+        default_aliases = (
+            {name: default_model for name in OPENAI_STANDARD_MODELS}
+            if default_model
+            else {}
+        )
+        model_aliases = _pairs("MODEL_ALIASES", default_aliases)
+        for alias, target in model_aliases.items():
+            if target not in models or not models[target].enabled:
+                raise ValueError(
+                    f"MODEL_ALIASES: {alias!r} verweist auf kein aktives Modell ({target!r})"
+                )
+
         cors = _get("CORS_ORIGINS", "*")
         return cls(
             output_dir=Path(_get("OUTPUT_DIR", "/output")),
@@ -254,6 +317,10 @@ class Settings:
             voice_text_required=_bool("VOICE_TEXT_REQUIRED", True),
             voice_cache_dir=Path(_get("VOICE_CACHE_DIR", "/voice-cache")),
             log_level=_get("LOG_LEVEL", "INFO").upper(),
+            default_model=default_model,
+            model_aliases=model_aliases,
+            openai_voice_map=_pairs("OPENAI_VOICE_MAP", {}),
+            max_audio_upload_mb=max(1, _int("MAX_AUDIO_UPLOAD_MB", 25)),
         )
 
     def active_models(self) -> dict[str, ModelConfig]:

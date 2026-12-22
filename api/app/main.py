@@ -7,12 +7,34 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
+import requests
+from fastapi import (
+    APIRouter,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .backends import BackendError, build_backends
-from .config import VALID_FORMATS, Settings
+from .config import (
+    OPENAI_ASR_FORMATS,
+    OPENAI_SPEECH_FORMATS,
+    OPENAI_STANDARD_VOICES,
+    VALID_FORMATS,
+    Settings,
+)
 from .docu import build_docu
 from .jobs import JobManager
 from .schemas import HealthInfo, JobInfo, JobList, ModelList, SpeechRequest, TTSRequest
@@ -37,8 +59,57 @@ MEDIA_TYPES = {
     "mp3": "audio/mpeg",
     "flac": "audio/flac",
     "ogg": "audio/ogg",
+    "opus": "audio/ogg",
+    "aac": "audio/aac",
+    "pcm": "audio/pcm",
     "zip": "application/zip",
 }
+
+
+def openai_error(
+    status_code: int,
+    message: str,
+    *,
+    error_type: str = "invalid_request_error",
+    param: str | None = None,
+    code: str | None = None,
+) -> HTTPException:
+    """HTTPException mit OpenAI-Fehlerobjekt (wird vom Exception-Handler geformt)."""
+    detail = {
+        "__openai_error__": True,
+        "message": str(message),
+        "type": error_type,
+        "param": param,
+        "code": code,
+    }
+    return HTTPException(status_code=status_code, detail=detail)
+
+
+def _detail_message(detail: object) -> tuple[str, str | None]:
+    """Menschenlesbare Nachricht + optionales Feld aus einem HTTPException-Detail."""
+    if isinstance(detail, dict):
+        message = detail.get("message") or detail.get("error") or str(detail)
+        param = detail.get("param")
+        if detail.get("available") and not any(
+            marker in message.lower() for marker in ("available:", "verfuegbar", "verfügbar")
+        ):
+            available = detail["available"]
+            if isinstance(available, (list, tuple)):
+                available = ", ".join(str(item) for item in available)
+            message = f"{message} (available: {available})"
+        return str(message), str(param) if param else None
+    if isinstance(detail, list):
+        return "; ".join(str(item) for item in detail), None
+    return str(detail), None
+
+
+def _openai_type_for_status(status_code: int) -> str:
+    return {
+        401: "authentication_error",
+        403: "permission_error",
+        404: "not_found_error",
+        429: "rate_limit_error",
+    }.get(status_code, "server_error" if status_code >= 500 else "invalid_request_error")
 
 _health_cache: dict[str, tuple[float, dict]] = {}
 
@@ -91,6 +162,66 @@ if settings.cors_origins:
     )
 
 
+def _is_v1_request(request: Request) -> bool:
+    return request.url.path.startswith("/v1/")
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+    if _is_v1_request(request):
+        detail = exc.detail
+        if isinstance(detail, dict) and detail.get("__openai_error__"):
+            error = {key: value for key, value in detail.items() if key != "__openai_error__"}
+        else:
+            message, param = _detail_message(detail)
+            error = {
+                "message": message,
+                "type": _openai_type_for_status(exc.status_code),
+                "param": param,
+                "code": "invalid_api_key" if exc.status_code == 401 else None,
+            }
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": error},
+            headers=getattr(exc, "headers", None),
+        )
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+        headers=getattr(exc, "headers", None),
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    errors = exc.errors()
+    if _is_v1_request(request):
+        first = errors[0] if errors else {}
+        loc = [
+            str(part)
+            for part in first.get("loc", ())
+            if part not in ("body", "query", "path", "header", "form")
+        ]
+        param = ".".join(loc) or None
+        message = first.get("msg") or "Invalid request"
+        if first.get("type") == "missing" and param:
+            message = f"Missing required parameter: {param}"
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "message": message,
+                    "type": "invalid_request_error",
+                    "param": param,
+                    "code": "missing_required_parameter"
+                    if first.get("type") == "missing"
+                    else "invalid_value",
+                }
+            },
+        )
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
+
+
 def require_api_key(
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     authorization: str | None = Header(default=None),
@@ -120,6 +251,45 @@ def _model_or_404(name: str):
     if not cfg.enabled:
         raise HTTPException(status_code=409, detail=f"Modell {name!r} ist deaktiviert")
     return cfg
+
+
+def _openai_model_object(cfg) -> dict:
+    return {
+        "id": cfg.slug,
+        "object": "model",
+        "created": 0,
+        "owned_by": "tts-api",
+    }
+
+
+def _resolve_openai_model(name: str | None):
+    raw = (name or "").strip() or settings.default_model
+    slug = raw if raw in settings.models else settings.model_aliases.get(raw, raw)
+    cfg = settings.models.get(slug)
+    if cfg is None or not cfg.enabled:
+        raise openai_error(
+            404,
+            f"The model '{raw}' does not exist or is not available.",
+            error_type="not_found_error",
+            param="model",
+            code="model_not_found",
+        )
+    return cfg
+
+
+def _resolve_openai_voice(voice: str | None, cfg) -> str | None:
+    raw = (voice or "").strip()
+    if not raw:
+        return cfg.voice or None
+    if raw in settings.openai_voice_map:
+        return settings.openai_voice_map[raw]
+    if raw in OPENAI_STANDARD_VOICES:
+        if cfg.cloning:
+            return cfg.voice or None
+        if cfg.voices:
+            return cfg.voice or cfg.voices[0]
+        return cfg.voice or None
+    return raw
 
 
 def _create_job(request: TTSRequest):
@@ -246,15 +416,24 @@ def health():
     }
 
 
-@router.get("/models", response_model=ModelList, tags=["Modelle"])
+@router.get("/models", tags=["OpenAI-kompatibel", "Modelle"])
 def list_models():
-    models = [cfg.public() for cfg in settings.active_models().values()]
-    return {"count": len(models), "models": models}
+    """OpenAI-kompatible Modellliste (plus Legacy-Felder fuer bestehende Clients)."""
+    active = settings.active_models()
+    data = [_openai_model_object(cfg) for cfg in active.values()]
+    legacy = [cfg.public() for cfg in active.values()]
+    return {
+        "object": "list",
+        "data": data,
+        "count": len(legacy),
+        "models": legacy,
+    }
 
 
-@router.get("/models/{name}", tags=["Modelle"])
+@router.get("/models/{name}", tags=["OpenAI-kompatibel", "Modelle"])
 def get_model(name: str):
-    return _model_or_404(name).public()
+    cfg = _resolve_openai_model(name)
+    return {**_openai_model_object(cfg), **cfg.public()}
 
 
 @router.get("/voices", tags=["Stimmen"])
@@ -434,8 +613,8 @@ def tts_sync(request: TTSRequest):
 
 @router.get(
     "/audio/voices",
-    tags=["OpenAI-kompatibel"],
-    summary="OpenAI-kompatibel: verfuegbare Stimmen",
+    tags=["Erweiterung"],
+    summary="Verfuegbare Stimmen (Extension fuer Music Assistant)",
 )
 def openai_voices():
     """Listet die Stimmen der zentralen Voice-Bibliothek.
@@ -452,53 +631,261 @@ def openai_voices():
     summary="OpenAI-kompatibel: Text rein, Audio raus",
     responses={
         200: {"description": "Fertige Audiodatei (Standard: MP3)"},
+        400: {"description": "Ungueltige Anfrage oder Stimme"},
         404: {"description": "Unbekanntes Modell"},
-        422: {"description": "Ungueltige Anfrage oder unbekannte Stimme"},
         500: {"description": "Synthese fehlgeschlagen"},
         504: {"description": "Zeitlimit erreicht"},
     },
 )
 def openai_speech(request: SpeechRequest):
-    """OpenAI-kompatibler Endpunkt, u. a. fuer Music Assistant.
+    """OpenAI-kompatibler Speech-Endpunkt.
 
-    Bildet das OpenAI-Schema auf die vorhandene Job-Pipeline ab und liefert
-    die Audiodaten direkt im Response-Body (HTTP 200).
+    Unterstuetzt Standard-Modellnamen (tts-1, tts-1-hd, gpt-4o-mini-tts),
+    Standard-Stimmen (alloy, nova, ...) und die Standard-Formate
+    mp3, opus, aac, flac, wav, pcm. Die Zuordnung erfolgt ueber
+    DEFAULT_MODEL, MODEL_ALIASES und OPENAI_VOICE_MAP.
     """
-    model = (request.model or "").strip()
-    if not model:
-        active = sorted(settings.active_models())
-        if not active:
-            raise HTTPException(status_code=503, detail="Kein aktives Modell konfiguriert")
-        model = active[0]
-    fmt = (request.response_format or "mp3").lower()
-    if fmt not in VALID_FORMATS:
-        raise HTTPException(
-            status_code=422,
-            detail=f"response_format muss einer von {', '.join(VALID_FORMATS)} sein",
+    cfg = _resolve_openai_model(request.model)
+    fmt = (request.response_format or "mp3").strip().lower()
+    if fmt not in OPENAI_SPEECH_FORMATS:
+        raise openai_error(
+            400,
+            f"Invalid response_format {fmt!r}. Allowed: {', '.join(OPENAI_SPEECH_FORMATS)}.",
+            param="response_format",
+            code="invalid_value",
         )
-    job = _create_job(
-        TTSRequest(model=model, text=request.input, voice=request.voice, format=fmt)
-    )
+    voice = _resolve_openai_voice(request.voice, cfg)
+    try:
+        job = _create_job(
+            TTSRequest(
+                model=cfg.slug,
+                text=request.input,
+                voice=voice,
+                format=fmt,
+            )
+        )
+    except HTTPException as exc:
+        message, param = _detail_message(exc.detail)
+        if exc.status_code == 404:
+            raise openai_error(
+                404, message, error_type="not_found_error", param="model", code="model_not_found"
+            ) from exc
+        if exc.status_code in (400, 413, 422):
+            raise openai_error(
+                400, message, param=param or "voice", code="invalid_value"
+            ) from exc
+        raise openai_error(
+            exc.status_code,
+            message,
+            error_type=_openai_type_for_status(exc.status_code),
+            param=param,
+        ) from exc
     job = manager.wait(job.id, settings.sync_timeout_s)
     if job is None:
-        raise HTTPException(status_code=404, detail="Job nicht gefunden")
+        raise openai_error(404, "Job not found.", error_type="not_found_error", code="job_not_found")
     if job.status == "failed":
-        raise HTTPException(
-            status_code=500,
-            detail={"message": "TTS fehlgeschlagen", "error": job.error, "id": job.id},
+        raise openai_error(
+            500,
+            f"Speech synthesis failed: {job.error or 'unknown error'}",
+            error_type="server_error",
+            code="speech_failed",
         )
     if job.status == "canceled":
-        raise HTTPException(status_code=409, detail={"message": "Job abgebrochen", "id": job.id})
+        raise openai_error(409, "Speech synthesis was canceled.", code="speech_canceled")
     if job.status != "done":
-        raise HTTPException(
-            status_code=504,
-            detail={
-                "message": "Zeitlimit erreicht",
-                "status_url": job.public()["status_url"],
-                "id": job.id,
-            },
+        raise openai_error(
+            504,
+            "Speech synthesis timed out; the job is still running.",
+            error_type="server_error",
+            code="speech_timeout",
         )
     return _artifact_response(job, download=False)
+
+
+def _normalize_asr_language(language: str | None) -> str | None:
+    raw = (language or "").strip().lower().replace("_", "-")
+    if not raw:
+        return None
+    code = raw.split("-", 1)[0]
+    return code or None
+
+
+def _call_whisper_asr(
+    filename: str,
+    content_type: str | None,
+    data: bytes,
+    *,
+    task: str,
+    language: str | None,
+    prompt: str | None,
+    response_format: str,
+    temperature: float | None,
+) -> requests.Response:
+    output = {
+        "json": "json",
+        "verbose_json": "json",
+        "text": "txt",
+        "srt": "srt",
+        "vtt": "vtt",
+    }[response_format]
+    params: dict[str, object] = {"task": task, "output": output, "encode": "true"}
+    if language and task == "transcribe":
+        params["language"] = language
+    if prompt:
+        params["initial_prompt"] = prompt
+    if temperature is not None:
+        params["temperature"] = temperature
+    if response_format == "verbose_json":
+        params["word_timestamps"] = "true"
+    return requests.post(
+        settings.asr_url,
+        params=params,
+        files={"audio_file": (filename, data, content_type or "application/octet-stream")},
+        timeout=(10, settings.asr_timeout_s),
+    )
+
+
+async def _openai_transcribe(
+    file: UploadFile,
+    *,
+    model: str,
+    language: str | None,
+    prompt: str | None,
+    response_format: str,
+    temperature: float | None,
+    task: str,
+):
+    fmt = (response_format or "json").strip().lower()
+    if fmt not in OPENAI_ASR_FORMATS:
+        raise openai_error(
+            400,
+            f"Invalid response_format {fmt!r}. Allowed: {', '.join(OPENAI_ASR_FORMATS)}.",
+            param="response_format",
+            code="invalid_value",
+        )
+    if not settings.asr_url:
+        raise openai_error(
+            503,
+            "Speech-to-text backend is not configured (ASR_URL).",
+            error_type="server_error",
+            code="transcription_unavailable",
+        )
+    data = await file.read()
+    if not data:
+        raise openai_error(400, "The audio file is empty.", param="file", code="invalid_value")
+    max_bytes = settings.max_audio_upload_mb * 1024 * 1024
+    if len(data) > max_bytes:
+        raise openai_error(
+            413,
+            f"Audio file is too large (max {settings.max_audio_upload_mb} MB).",
+            param="file",
+            code="file_too_large",
+        )
+    lang = _normalize_asr_language(language)
+    try:
+        response = await run_in_threadpool(
+            _call_whisper_asr,
+            file.filename or "audio",
+            file.content_type,
+            data,
+            task=task,
+            language=lang,
+            prompt=prompt,
+            response_format=fmt,
+            temperature=temperature,
+        )
+    except requests.RequestException as exc:
+        raise openai_error(
+            503,
+            f"Speech-to-text backend is unreachable: {exc}",
+            error_type="server_error",
+            code="transcription_unavailable",
+        ) from exc
+    if response.status_code >= 400:
+        detail = (response.text or "").strip()[:500] or f"HTTP {response.status_code}"
+        if response.status_code == 400:
+            raise openai_error(400, f"Speech-to-text request rejected: {detail}", param="file")
+        raise openai_error(
+            502,
+            f"Speech-to-text backend error: {detail}",
+            error_type="server_error",
+            code="transcription_failed",
+        )
+    if fmt in ("text", "srt", "vtt"):
+        return Response(content=response.text, media_type="text/plain; charset=utf-8")
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {"text": response.text.strip()}
+    if not isinstance(payload, dict):
+        payload = {"text": str(payload)}
+    text = str(payload.get("text") or "").strip()
+    if fmt == "json":
+        return {"text": text}
+    segments = payload.get("segments") or []
+    duration = payload.get("duration") or 0
+    if not duration and isinstance(segments, list) and segments:
+        try:
+            duration = max(float(item.get("end", 0)) for item in segments if isinstance(item, dict))
+        except (TypeError, ValueError):
+            duration = 0
+    result: dict[str, object] = {
+        "task": task,
+        "language": payload.get("language") or (lang if task == "transcribe" else None),
+        "duration": duration,
+        "text": text,
+        "segments": segments,
+    }
+    if payload.get("words") is not None:
+        result["words"] = payload["words"]
+    return result
+
+
+@router.post(
+    "/audio/transcriptions",
+    tags=["OpenAI-kompatibel"],
+    summary="OpenAI-kompatibel: Audio zu Text (Whisper)",
+)
+async def openai_transcriptions(
+    file: UploadFile = File(..., description="Audiodatei (mp3, wav, flac, ogg, m4a ...)"),
+    model: str = Form(default="whisper-1", description="Modellname (wird akzeptiert, Backend ist ASR_URL)"),
+    language: str | None = Form(default=None, description="ISO-639-1-Sprachcode, z. B. de"),
+    prompt: str | None = Form(default=None, description="Optionaler Kontext/Prompt"),
+    response_format: str = Form(default="json", description="json, text, srt, verbose_json oder vtt"),
+    temperature: float | None = Form(default=None, description="Sampling-Temperatur 0-1"),
+):
+    return await _openai_transcribe(
+        file,
+        model=model,
+        language=language,
+        prompt=prompt,
+        response_format=response_format,
+        temperature=temperature,
+        task="transcribe",
+    )
+
+
+@router.post(
+    "/audio/translations",
+    tags=["OpenAI-kompatibel"],
+    summary="OpenAI-kompatibel: Audio zu englischem Text (Whisper)",
+)
+async def openai_translations(
+    file: UploadFile = File(..., description="Audiodatei (mp3, wav, flac, ogg, m4a ...)"),
+    model: str = Form(default="whisper-1", description="Modellname (wird akzeptiert, Backend ist ASR_URL)"),
+    prompt: str | None = Form(default=None, description="Optionaler Kontext/Prompt"),
+    response_format: str = Form(default="json", description="json, text, srt, verbose_json oder vtt"),
+    temperature: float | None = Form(default=None, description="Sampling-Temperatur 0-1"),
+):
+    return await _openai_transcribe(
+        file,
+        model=model,
+        language=None,
+        prompt=prompt,
+        response_format=response_format,
+        temperature=temperature,
+        task="translate",
+    )
 
 
 app.include_router(router)

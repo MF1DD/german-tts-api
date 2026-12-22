@@ -37,13 +37,47 @@ gemeinsam genutzt – siehe [docs/voices.md](docs/voices.md).
 
 ## Voraussetzungen
 
-- Linux mit **Vulkan-fähiger GPU** (AMD oder Intel über `/dev/dri`). Der
-  mitgelieferte audio.cpp-Build ist ein Vulkan-Image; **NVIDIA ist nicht
-  abgedeckt**.
+- **GPU-Betrieb (Standard):** Linux mit **Vulkan-fähiger GPU** (AMD oder Intel
+  über `/dev/dri`). Der mitgelieferte audio.cpp-Build ist ein Vulkan-Image;
+  **NVIDIA ist nicht abgedeckt**.
+- **CPU-Betrieb:** ohne GPU lauffähig, aber deutlich langsamer. Dafür die
+  CPU-Override-Compose verwenden (siehe [Container und Plattform](#container-und-plattform)).
 - Docker + Docker Compose v2
 - ca. **60 GB** freier Platz für die Modellgewichte
 - Die Render-/Video-Gruppen-IDs des Hosts (`GID_RENDER`, `GID_VIDEO` in `.env`),
-  siehe `docker compose exec audiocpp id`
+  ermitteln mit:
+  ```bash
+  stat -c '%g' /dev/dri/renderD128   # GID_RENDER
+  stat -c '%g' /dev/dri/card0        # GID_VIDEO
+  ```
+  Die UID/GID des Host-Users (`TTS_UID`, `TTS_GID`) bei Bedarf mit `id -u` /
+  `id -g` setzen.
+
+## Container und Plattform
+
+Der Stack besteht aus **zwei Containern**:
+
+| Service | Aufgabe | Architektur |
+|---|---|---|
+| `api` | FastAPI-Orchestrator (`python:3.12-slim`) | linux/amd64 + linux/arm64 (lokal gebaut) |
+| `audiocpp` | TTS-Engine `ghcr.io/0xshug0/audio.cpp:full-vulkan` | linux/amd64 + linux/arm64 (Vulkan **oder** CPU) |
+
+Die `api` ist plattformunabhängig (Python/FastAPI). Der GPU-Pfad von
+`audiocpp` benötigt Linux mit Vulkan und `/dev/dri`; auf macOS, Windows oder
+Systemen ohne GPU funktioniert der Stack über die CPU-Override-Datei:
+
+```bash
+# GPU (Standard, Linux + Vulkan):
+docker compose up -d --build
+
+# CPU (überall, wo Docker läuft; deutlich langsamer):
+docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d --build
+```
+
+Auf dem Host müssen keine Python-Pakete installiert werden; alles läuft in
+Docker. Für den optionalen ASR-Betrieb (`VERIFY=true` bzw. `/v1/audio/transcriptions`)
+wird zusätzlich ein Whisper-Dienst unter `ASR_URL` benötigt (nicht Teil der
+Compose-Datei).
 
 ## Schnellstart
 
@@ -52,22 +86,65 @@ git clone https://github.com/MF1DD/german-tts-api.git && cd german-tts-api
 cp .env.example .env
 # Modellgewichte nach ./models legen (siehe docs/models.md)
 make build                    # API-Image bauen
-make up                       # Stack starten
+make up                       # Stack starten (GPU/Vulkan)
 make health                   # API + Backends prüfen
 make smoke                    # kurzer End-to-End-Test (higgs)
 ```
 
+CPU statt GPU: `docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d --build`.
+
 Logs: `make logs` · Status: `make ps` · Stoppen: `make down`
 
-Sofort ohne eigene Stimme loslegen: `qwen3-customvoice` nutzt neun eingebaute
-Sprecher und braucht keine Datei in `voices/`.
+## OpenAI-Kompatibilität
 
-```bash
-curl -s -X POST http://localhost:8300/v1/tts \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"qwen3-customvoice","voice":"vivian","text":"Hallo Welt."}' \
-  -o hallo.wav
+Die API spricht die OpenAI-Audio-API für die Standard-Endpunkte. Jeder
+OpenAI-SDK-Client kann mit `base_url=http://localhost:8300/v1` und einem
+beliebigen `api_key` (bzw. `API_KEY` aus der `.env`) genutzt werden:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8300/v1", api_key="local")
+
+audio = client.audio.speech.create(
+    model="tts-1",          # Alias auf DEFAULT_MODEL (Standard: higgs)
+    voice="alloy",          # Standard-Stimme -> Standardstimme des Modells
+    input="Guten Tag, hier spricht die lokale TTS-API.",
+    response_format="mp3",
+)
+audio.write_to_file("hallo.mp3")
 ```
+
+### Standard-Endpunkte
+
+| Endpoint | Beschreibung |
+|---|---|
+| `POST /v1/audio/speech` | TTS; `model`, `input`, `voice`, `response_format` (`mp3`, `opus`, `aac`, `flac`, `wav`, `pcm`), `speed`/`instructions` werden akzeptiert und ignoriert |
+| `GET /v1/models` | OpenAI-Modellliste (`object: "list"`, `data: [{id, object, created, owned_by}]`) |
+| `GET /v1/models/{model}` | Ein Modell (Standardfelder + Erweiterungs-Metadaten) |
+| `POST /v1/audio/transcriptions` | Speech-to-Text über `ASR_URL` (Multipart: `file`, `model`, `language`, `prompt`, `response_format`, `temperature`) |
+| `POST /v1/audio/translations` | Speech-to-Text nach Englisch über `ASR_URL` |
+
+`/v1/audio/transcriptions` und `/v1/audio/translations` unterstützen
+`response_format`: `json`, `text`, `srt`, `verbose_json`, `vtt` und benötigen
+einen erreichbaren Whisper-Dienst unter `ASR_URL`. Der Modellname wird
+akzeptiert (z. B. `whisper-1`); das Backend ist immer `ASR_URL`.
+
+### Modell- und Stimmen-Aliase
+
+- `DEFAULT_MODEL` (Standard: erstes aktives Modell aus `MODELS`, Beispiel `higgs`)
+- `MODEL_ALIASES` (Standard: `tts-1`, `tts-1-hd`, `gpt-4o-mini-tts` → `DEFAULT_MODEL`)
+- `OPENAI_VOICE_MAP` (z. B. `alloy=meine_stimme,nova=andere_stimme`);
+  ohne Mapping nutzen die Standard-Stimmen `alloy`, `echo`, `fable`, `onyx`,
+  `nova`, `shimmer`, … die Standardstimme des gewählten Modells.
+- Fehler unter `/v1/*` kommen im OpenAI-Format:
+  `{"error": {"message", "type", "param", "code"}}`.
+
+Die Standard-Endpunkte sind um projekt-eigene **Erweiterungen** ergänzt:
+asynchrone Jobs (`/v1/jobs`), synchrones `/v1/tts`, Voice-Bibliothek
+(`/v1/voices`, `/v1/audio/voices`, `/v1/models/{name}/voices`) und `/health`.
+Diese Erweiterungen sind kein OpenAI-Standard und in der Tabelle unten
+dokumentiert.
 
 ## Modelle
 
@@ -216,14 +293,23 @@ mitschicken – als Header `X-API-Key: <key>` oder `Authorization: Bearer <key>`
 | `POST` | `/v1/jobs/{id}/cancel` | Job abbrechen |
 | `DELETE` | `/v1/jobs/{id}` | Fertigen Job inkl. Dateien löschen |
 | `POST` | `/v1/tts` | Synchron: Text rein, Audiodatei raus |
-| `GET` | `/v1/models` | Konfigurierte Modelle + Defaults |
-| `GET` | `/v1/models/{name}` | Ein Modell im Detail |
+| `GET` | `/v1/models` | OpenAI-Modellliste + Defaults (Legacy-Felder) |
+| `GET` | `/v1/models/{name}` | Ein Modell im Detail (inkl. Alias-Auflösung) |
 | `GET` | `/v1/models/{name}/voices` | Verfügbare Stimmen des Modells |
 | `GET` | `/v1/voices` | Alle Stimmen der zentralen Voice-Bibliothek |
 | `GET` | `/v1/voices/{name}` | Eine Stimme inkl. Transkript |
+| `POST` | `/v1/audio/speech` | OpenAI-kompatibel: Text rein, Audio raus |
+| `POST` | `/v1/audio/transcriptions` | OpenAI-kompatibel: Audio zu Text (Whisper/ASR) |
+| `POST` | `/v1/audio/translations` | OpenAI-kompatibel: Audio zu englischem Text |
+| `GET` | `/v1/audio/voices` | Erweiterung: Stimmenliste für Music Assistant |
 | `GET` | `/health` | API- und Backend-Status + Job-Zähler |
 | `GET` | `/docu` | Vollständige Doku (Markdown) |
 | `GET` | `/docu.txt` | Vollständige Doku (Plaintext) |
+
+OpenAI-kompatibel sind `/v1/audio/speech`, `/v1/audio/transcriptions`,
+`/v1/audio/translations`, `/v1/models` und `/v1/models/{model}`. Alle übrigen
+Endpunkte (`/v1/jobs*`, `/v1/tts`, `/v1/voices*`, `/v1/audio/voices`,
+`/v1/models/{name}/voices`) sind dokumentierte Erweiterungen dieses Projekts.
 
 ### Job anlegen
 

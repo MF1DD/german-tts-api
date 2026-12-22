@@ -484,12 +484,18 @@ class JobManager:
             job.percent = 98.0
             self._save(job)
             target = job.dir / f"final.{fmt}"
+            raw_duration: float | None = None
+            if fmt == "pcm":
+                raw_duration, _ = audio.probe(raw)
             if fmt == "wav":
                 raw.replace(target)
             else:
                 audio.convert(raw, target, fmt)
                 raw.unlink(missing_ok=True)
-            duration, rate = audio.probe(target)
+            if fmt == "pcm":
+                duration, rate = raw_duration or 0.0, 24000
+            else:
+                duration, rate = audio.probe(target)
             job.result = {
                 "artifact": "audio",
                 "file": target.name,

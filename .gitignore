@@ -1,7 +1,13 @@
 # Secrets und Laufzeitdaten
 .env
-output/
-voice-cache/
+output/*
+!output/.gitkeep
+!output/audiocpp/
+!output/audiocpp/.gitkeep
+voice-cache/*
+!voice-cache/.gitkeep
+models/*
+!models/.gitkeep
 __pycache__/
 *.pyc
 .venv/

@@ -3,7 +3,7 @@ SHELL := /bin/bash
 COMPOSE := docker compose
 API := http://localhost:$${API_PORT:-8300}
 
-.PHONY: help build up down stop restart logs ps health models smoke client longform voicetest
+.PHONY: help build up up-cpu down stop restart logs ps health models smoke client longform voicetest
 
 help: ## Zeigt diese Hilfe
 	@echo "TTS-API"
@@ -18,6 +18,9 @@ build: ## API-Image bauen
 
 up: ## Stack starten (Images muessen vorhanden sein)
 	$(COMPOSE) up -d --no-build
+
+up-cpu: ## CPU-Stack ohne GPU starten (baut bei Bedarf)
+	$(COMPOSE) -f docker-compose.yml -f docker-compose.cpu.yml up -d --build
 
 down: ## Stack stoppen
 	$(COMPOSE) down

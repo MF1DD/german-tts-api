@@ -109,6 +109,9 @@ def convert(source: Path, target: Path, fmt: str) -> None:
         "mp3": ["-c:a", "libmp3lame", "-q:a", "2"],
         "flac": ["-c:a", "flac"],
         "ogg": ["-c:a", "libvorbis", "-q:a", "4"],
+        "opus": ["-c:a", "libopus", "-b:a", "64k"],
+        "aac": ["-c:a", "aac", "-b:a", "128k", "-f", "adts"],
+        "pcm": ["-f", "s16le", "-acodec", "pcm_s16le", "-ar", "24000", "-ac", "1"],
     }.get(fmt)
     if codec is None:
         raise AudioError(f"Unbekanntes Format: {fmt}")

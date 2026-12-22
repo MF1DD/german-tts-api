@@ -1,0 +1,19 @@
+# CPU-Override fuer Systeme ohne Vulkan-GPU (z. B. Laptop, macOS/Windows-Docker).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d --build
+#
+# Die API bleibt unveraendert; audio.cpp rechnet auf der CPU (langsamer).
+# Fuer GPU-Betrieb die Basis-Compose ohne diesen Override verwenden.
+services:
+  audiocpp:
+    command:
+      - server
+      - --config
+      - /config/server.json
+      - --backend
+      - cpu
+      - --device
+      - "0"
+      - --log
+    devices: !reset []
+    group_add: !reset []
